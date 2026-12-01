@@ -27,6 +27,7 @@ video,.view canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:c
 .card input,.card textarea{font:inherit;border:0;background:transparent;color:#111;width:100%;padding:2px 0;resize:none;outline:none}
 .card input{font-size:21px;font-weight:700;border-bottom:2px solid #111;letter-spacing:.02em}
 .card textarea{font-size:15px;height:2.7em}
+.card input.ok{border-bottom-color:#1f9d55;color:#0b6b37}.card input.bad{border-bottom-color:#d6262b;color:#a1151a}
 .card input::placeholder,.card textarea::placeholder{color:#999;font-weight:400}
 .row{display:grid;grid-template-columns:1fr 1.5fr 1fr;gap:8px;align-items:center}
 .row2{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
@@ -65,7 +66,7 @@ input[type=file]{display:none}
     <button id="add">+ Dodaj</button>
   </div>
   <div class="row2">
-    <button id="open">Lista (0)</button>
+    <button id="open">Lista / Šifarnik</button>
     <button id="share" class="vb">Viber</button>
     <button id="csv">CSV</button>
   </div>
@@ -79,6 +80,12 @@ input[type=file]{display:none}
     <button id="share2" class="vb">Viber</button>
     <button id="clear">Obriši sve</button>
   </div>
+  <div class="row2" style="margin-top:8px;grid-template-columns:2fr 1fr">
+    <button id="kbtn">Učitaj šifarnik (CSV)</button>
+    <button id="kclr">Ukloni</button>
+  </div>
+  <div class="st" id="kinfo" style="max-width:none;white-space:normal;margin-top:6px"></div>
+  <input type="file" id="kfile" accept=".csv,.txt,text/csv,text/plain">
 </div>
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/tesseract.min.js"></script>
 <script src="parse.js"></script>
@@ -87,12 +94,13 @@ input[type=file]{display:none}
 const $=id=>document.getElementById(id);
 const KEY='skener-v2';
 let items=[];try{items=JSON.parse(localStorage.getItem(KEY)||'[]')}catch(e){}
-let cur=null; // poslednji dodat artikal koji se uređuje
+let cur=null;
+let known=[];try{known=JSON.parse(localStorage.getItem('skener-sifarnik')||'[]')}catch(e){} // poslednji dodat artikal koji se uređuje
 const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(items))}catch(e){}};
 const st=(t,err)=>{const s=$('st');s.textContent=t;s.className='st'+(err?' err':'')};
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function render(){
-  $('open').textContent='Lista ('+items.length+')';$('lt').textContent='Lista ('+items.length+')';
+  $('open').textContent='Lista ('+items.length+')'+(known.length?' ✓':'');$('lt').textContent='Lista ('+items.length+')';
   $('list').innerHTML=items.length?items.map((it,i)=>'<div class="it"><b>'+esc(it.sifra)+'</b><span>'+esc(it.opis)+'</span><button data-del="'+i+'">Ukloni</button></div>').reverse().join(''):'<div class="empty">Lista je prazna.</div>';
 }
 $('list').addEventListener('click',e=>{const b=e.target.closest('[data-del]');if(!b)return;const it=items.splice(+b.dataset.del,1)[0];if(it===cur)cur=null;save();render()});
@@ -134,15 +142,55 @@ function prep(src,sx,sy,sw,sh,rot){
   g.putImageData(im,0,0);
   return c;
 }
+let worker2=null;
+async function codeWorker(){
+  if(worker2)return worker2;
+  const w=await Tesseract.createWorker('eng');
+  await w.setParameters({tessedit_char_whitelist:'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789',tessedit_pageseg_mode:'7'});
+  return worker2=w;
+}
+// drugo citanje: samo red sa sifrom, uvecan, samo velika slova i cifre
+async function refineCode(cv,blocks,first){
+  const lines=[];for(const b of blocks||[])for(const p of b.paragraphs||[])for(const l of p.lines||[])lines.push(l);
+  let bl=null,bs=0;for(const l of lines){const c=codeInLine(l.text);if(c.score>bs){bs=c.score;bl=l}}
+  if(!bl)return null;
+  const {x0,y0,x1,y1}=bl.bbox,h=y1-y0,pad=Math.round(h*0.35);
+  const sx=Math.max(0,x0-pad),sy=Math.max(0,y0-pad),sw=Math.min(cv.width-sx,x1-x0+2*pad),sh=Math.min(cv.height-sy,h+2*pad);
+  const k=Math.min(3,Math.max(1,110/h));
+  const c=document.createElement('canvas');c.width=Math.round(sw*k);c.height=Math.round(sh*k);
+  const g=c.getContext('2d');g.imageSmoothingQuality='high';g.drawImage(cv,sx,sy,sw,sh,0,0,c.width,c.height);
+  const w=await codeWorker();const r=await w.recognize(c);
+  const t=r.data.text.replace(/\s+/g,'');
+  const cand=codeInLine(t).code||t;
+  if(cand.length<8)return null;
+  return {code:fixCode(cand),conf:r.data.confidence};
+}
 async function readImage(src,sx,sy,sw,sh){
   const w=await initOCR();
   let best=null;
   for(const rot of [0,90,270,180,-8,8]){
-    const r=await w.recognize(prep(src,sx,sy,sw,sh,rot));
+    const cv=prep(src,sx,sy,sw,sh,rot);
+    const r=await w.recognize(cv,{},{text:true,blocks:true});
     const p=parseLabel(r.data.text),cf=r.data.confidence;
     const score=cf+(p.ok?30:0)+(p.sifra.length===16?15:0)+(/^[A-Z]{2,}/.test(p.sifra)?5:0)+20*(p.q||0);
-    if(!best||score>best.score)best={...p,score,conf:cf};
+    if(!best||score>best.score)best={...p,score,conf:cf,cv,blocks:r.data.blocks};
     if(p.ok&&cf>=60&&p.q>=0.6)break;
+  }
+  if(best&&best.ok){
+    try{const rc=await refineCode(best.cv,best.blocks);
+      if(rc){
+        // ako se razlikuju, uzmi ono sto je bolje: poznata sifra > vise pouzdanosti
+        const k1=matchKnown(best.sifra,known),k2=matchKnown(rc.code,known);
+        if(k2&&(!k1||k2.dist<k1.dist))best.sifra=rc.code;
+        else if(!k1&&!k2&&rc.conf>=best.conf-5)best.sifra=rc.code;
+      }}catch(e){}
+  }
+  if(best){delete best.cv;delete best.blocks}
+  // sifarnik: ispravka na najblizu poznatu sifru
+  if(best&&best.ok&&known.length){
+    const m=matchKnown(best.sifra,known);
+    if(m&&!m.ambiguous){best.fixed=m.dist>0?best.sifra:'';best.sifra=m.sifra;if(m.opis)best.opis=m.opis;best.known=true}
+    else best.unknown=true;
   }
   return best;
 }
@@ -151,7 +199,9 @@ function addResult(p,src){
   if(!p.ok){st('Šifra nije prepoznata'+(src?' ('+src+')':'')+'. Probajte bliže i ravnije, ili upišite ručno.',true);cur=null;return}
   const dup=items.some(x=>x.sifra===p.sifra);
   cur={sifra:p.sifra,opis:p.opis,vreme:new Date().toLocaleString('sr-RS')};items.push(cur);save();render();
-  st((dup?'Ponovo: ':'Dodato: ')+p.sifra+(p.conf<60?' – proverite':''),dup||p.conf<60);
+  const warn=dup||p.unknown||(!p.known&&p.conf<60);
+  st((dup?'Ponovo: ':'Dodato: ')+p.sifra+(p.known?' ✓ iz šifarnika'+(p.fixed?' (pročitano '+p.fixed+')':''):p.unknown?' – nema u šifarniku, proverite':p.conf<60?' – proverite':''),warn);
+  $('code').classList.toggle('ok',!!p.known);$('code').classList.toggle('bad',!!(p.unknown||(!p.known&&p.conf<60)));
   if(navigator.vibrate)navigator.vibrate(60);
 }
 let busy=false;
@@ -203,6 +253,29 @@ $('copy').addEventListener('click',async()=>{try{await navigator.clipboard.write
 let armed=0;$('clear').addEventListener('click',e=>{if(!armed){armed=1;e.target.textContent='Sigurno?';setTimeout(()=>{armed=0;e.target.textContent='Obriši sve'},3000);return}
   armed=0;e.target.textContent='Obriši sve';items=[];cur=null;save();render();st('Lista obrisana.')});
 
+function kinfo(){$('kinfo').textContent=known.length?'Šifarnik: '+known.length+' šifri. Pročitana šifra se ispravlja na najbližu poznatu, a opis se uzima iz šifarnika.':'Šifarnik nije učitan. Učitajte CSV iz vašeg programa (prva kolona šifra, druga naziv) za tačnije čitanje.'}
+function parseKnown(t){
+  const out=[],seen=new Set();
+  for(const raw of t.split(/\r?\n/)){
+    const line=raw.trim();if(!line)continue;
+    const sep=line.includes(';')?';':line.includes('\t')?'\t':',';
+    const cells=line.split(sep).map(c=>c.replace(/^"|"$/g,'').replace(/""/g,'"').trim());
+    const ci=cells.findIndex(c=>/^[A-Z0-9]{6,24}$/i.test(c.replace(/\s/g,''))&&/[0-9]/.test(c));
+    if(ci<0)continue;
+    const sifra=cells[ci].replace(/\s/g,'').toUpperCase();if(seen.has(sifra))continue;seen.add(sifra);
+    const opis=cells.filter((c,i)=>i!==ci&&/[A-Za-z]{3,}/.test(c)).sort((a,b)=>b.length-a.length)[0]||'';
+    out.push({sifra,opis});
+  }
+  return out;
+}
+$('kbtn').addEventListener('click',()=>$('kfile').click());
+$('kfile').addEventListener('change',async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;
+  let t=await f.text();if(/\uFFFD/.test(t)){try{t=new TextDecoder('windows-1250').decode(await f.arrayBuffer())}catch(x){}}
+  const k=parseKnown(t);if(!k.length){st('U fajlu nisu nađene šifre.',true);return}
+  known=k;try{localStorage.setItem('skener-sifarnik',JSON.stringify(known))}catch(x){st('Šifarnik je prevelik za memoriju telefona.',true)}
+  kinfo();st('Šifarnik učitan: '+k.length+' šifri.')});
+$('kclr').addEventListener('click',()=>{known=[];try{localStorage.removeItem('skener-sifarnik')}catch(x){}kinfo();st('Šifarnik uklonjen.')});
+kinfo();
 render();startCam();initOCR().catch(()=>{});
 if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
 }
