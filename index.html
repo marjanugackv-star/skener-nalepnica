@@ -89,6 +89,7 @@ input[type=file]{display:none}
 </div>
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/tesseract.min.js"></script>
 <script src="parse.js"></script>
+<script src="label.js"></script>
 <script>
 {
 const $=id=>document.getElementById(id);
@@ -165,16 +166,40 @@ async function refineCode(cv,blocks,first){
   if(cand.length<8)return null;
   return {code:fixCode(cand),conf:r.data.confidence};
 }
+function cropRot(src,cx,cy,L,S,ang){
+  const W=Math.round(L),H=Math.round(S),c=document.createElement('canvas');c.width=W;c.height=H;
+  const g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,W,H);
+  g.translate(W/2,H/2);g.rotate(-ang*Math.PI/180);g.drawImage(src,-cx,-cy);return c;
+}
+// pronadji bele nalepnice u kadru; vraca isecke (najverovatnija prva) + ceo kadar kao rezerva
+function regions(src,sx,sy,sw,sh){
+  const out=[];
+  try{
+    const k=Math.min(1,360/Math.max(sw,sh)),w=Math.round(sw*k),h=Math.round(sh*k);
+    const c=document.createElement('canvas');c.width=w;c.height=h;const g=c.getContext('2d',{willReadFrequently:true});
+    g.drawImage(src,sx,sy,sw,sh,0,0,w,h);
+    for(const l of findLabels(g.getImageData(0,0,w,h).data,w,h)){
+      let ang=l.ang;if(ang>90)ang-=180;if(ang<-90)ang+=180;
+      const L=l.L/k*1.1,S=l.S/k*1.2,cx=sx+l.cx/k,cy=sy+l.cy/k;
+      out.push({cv:cropRot(src,cx,cy,L,S,ang),rots:l.L/l.S<1.5?[0,180,90,270]:[0,180]});
+    }
+  }catch(e){}
+  const c=document.createElement('canvas');c.width=Math.round(sw);c.height=Math.round(sh);c.getContext('2d').drawImage(src,sx,sy,sw,sh,0,0,c.width,c.height);
+  out.push({cv:c,rots:[0,90,270,180,-8,8]});
+  return out;
+}
 async function readImage(src,sx,sy,sw,sh){
   const w=await initOCR();
   let best=null;
-  for(const rot of [0,90,270,180,-8,8]){
-    const cv=prep(src,sx,sy,sw,sh,rot);
-    const r=await w.recognize(cv,{},{text:true,blocks:true});
-    const p=parseLabel(r.data.text),cf=r.data.confidence;
-    const score=cf+(p.ok?30:0)+(p.sifra.length===16?15:0)+(/^[A-Z]{2,}/.test(p.sifra)?5:0)+20*(p.q||0);
-    if(!best||score>best.score)best={...p,score,conf:cf,cv,blocks:r.data.blocks};
-    if(p.ok&&cf>=60&&p.q>=0.6)break;
+  outer:for(const rg of regions(src,sx,sy,sw,sh)){
+    for(const rot of rg.rots){
+      const cv=prep(rg.cv,0,0,rg.cv.width,rg.cv.height,rot);
+      const r=await w.recognize(cv,{},{text:true,blocks:true});
+      const p=parseLabel(r.data.text),cf=r.data.confidence;
+      const score=cf+(p.ok?30:0)+(p.sifra.length===16?15:0)+(/^[A-Z]{2,}/.test(p.sifra)?5:0)+20*(p.q||0)+(known.length&&p.ok&&matchKnown(p.sifra,known)?25:0);
+      if(!best||score>best.score)best={...p,score,conf:cf,cv,blocks:r.data.blocks};
+      if(p.ok&&cf>=62&&p.q>=0.6)break outer;
+    }
   }
   if(best&&best.ok){
     try{const rc=await refineCode(best.cv,best.blocks);

@@ -1,5 +1,5 @@
-const C='skener-v3';
-self.addEventListener('install',e=>{self.skipWaiting();e.waitUntil(caches.open(C).then(c=>c.addAll(['./','index.html','parse.js','manifest.json','icon.svg'])))});
+const C='skener-v4';
+self.addEventListener('install',e=>{self.skipWaiting();e.waitUntil(caches.open(C).then(c=>c.addAll(['./','index.html','parse.js','label.js','manifest.json','icon.svg'])))});
 self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
 self.addEventListener('fetch',e=>{
   const u=e.request.url;if(e.request.method!=='GET')return;
